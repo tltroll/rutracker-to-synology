@@ -22,7 +22,7 @@ from config import (
     RUTRACKER_MAX_PAGES,
     RUTRACKER_MIN_SEEDERS,  # noqa: F401  (экспорт для удобства внешнего импорта)
     RUTRACKER_PASSWORD,
-    RUTRACKER_PROXY,
+    PROXY_URL,
     RUTRACKER_SEARCH_CACHE_TTL,
     RUTRACKER_USER_AGENT,
 )
@@ -41,7 +41,7 @@ class RutrackerSearchClient:
     def __init__(self) -> None:
         self.login = RUTRACKER_LOGIN
         self.password = RUTRACKER_PASSWORD
-        self.proxy = RUTRACKER_PROXY if RUTRACKER_PROXY else None
+        self.proxy = PROXY_URL or None
         self.user_agent = RUTRACKER_USER_AGENT if RUTRACKER_USER_AGENT else None
         self.max_pages = RUTRACKER_MAX_PAGES
         self.cache_ttl = RUTRACKER_SEARCH_CACHE_TTL

@@ -12,11 +12,12 @@ if env_path.exists():
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
 # Опционально: URL для webhook (если не задан, используется polling)
 WEBHOOK_URL = os.getenv('WEBHOOK_URL', '')
+# Опционально: HTTP/SOCKS-прокси для Telegram API и RuTracker
+PROXY_URL = os.getenv('PROXY_URL', '')
 
 # Rutracker
 RUTRACKER_LOGIN = os.getenv('RUTRACKER_LOGIN', '')
 RUTRACKER_PASSWORD = os.getenv('RUTRACKER_PASSWORD', '')
-RUTRACKER_PROXY = os.getenv('RUTRACKER_PROXY', '')  # Опционально: http://proxy_ip:port
 RUTRACKER_USER_AGENT = os.getenv('RUTRACKER_USER_AGENT', '')  # Опционально: кастомный User-Agent
 
 # Rutracker - параметры поиска и фильтрации

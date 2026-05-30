@@ -4,6 +4,7 @@ import logging
 import re
 from typing import Any, Awaitable, Callable
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, 
@@ -18,7 +19,7 @@ from py_rutracker.exceptions import RuTrackerAuthError, RuTrackerRequestError
 
 from config import (
     TELEGRAM_BOT_TOKEN, validate_config, ALLOWED_USER_IDS, WEBHOOK_URL,
-    RUTRACKER_MIN_SEEDERS,
+    RUTRACKER_MIN_SEEDERS, PROXY_URL,
 )
 from rutracker_client import RutrackerSearchClient
 from kinopub_client import KinopubSearchClient
@@ -66,7 +67,8 @@ class AccessControlMiddleware(BaseMiddleware):
 
 
 # Инициализация бота и диспетчера
-bot = Bot(token=TELEGRAM_BOT_TOKEN)
+_session = AiohttpSession(proxy=PROXY_URL) if PROXY_URL else None
+bot = Bot(token=TELEGRAM_BOT_TOKEN, session=_session) if _session else Bot(token=TELEGRAM_BOT_TOKEN)
 storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
 
@@ -109,14 +111,34 @@ class TaskMonitor:
         self.bot = bot
         self.synology_client = synology_client
         self.monitoring_tasks = {}  # task_id -> asyncio.Task
-        
+
+    async def _edit_message_safe(
+        self, chat_id: int, message_id: int, text: str, reply_markup=None, *, has_photo: bool = False
+    ):
+        try:
+            if has_photo:
+                await self.bot.edit_message_caption(
+                    chat_id=chat_id, message_id=message_id, caption=text, reply_markup=reply_markup
+                )
+            else:
+                await self.bot.edit_message_text(
+                    chat_id=chat_id, message_id=message_id, text=text, reply_markup=reply_markup
+                )
+        except Exception as e:
+            logger.warning(f"Ошибка при редактировании сообщения {message_id}: {e}")
+            try:
+                await self.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+            except Exception:
+                pass
+
     async def start_monitoring(
         self,
         task_id: str,
         user_id: int,
         title: str,
         size: str,
-        message_id: int
+        message_id: int,
+        has_photo: bool = False,
     ):
         """
         Начинает мониторинг задачи загрузки.
@@ -127,13 +149,15 @@ class TaskMonitor:
             title: Название фильма/торрента
             size: Размер файла
             message_id: ID сообщения для редактирования
+            has_photo: True, если сообщение с постером (редактировать caption)
         """
         # Сохраняем информацию о задаче
         task_monitor_storage[task_id] = {
             'user_id': user_id,
             'title': title,
             'size': size,
-            'message_id': message_id
+            'message_id': message_id,
+            'has_photo': has_photo,
         }
         
         # Запускаем задачу мониторинга
@@ -154,6 +178,7 @@ class TaskMonitor:
         title = task_info['title']
         size = task_info['size']
         message_id = task_info['message_id']
+        has_photo = task_info.get('has_photo', False)
         
         check_interval = 1 * 60  # По умолчанию 1 минута
         
@@ -212,7 +237,8 @@ class TaskMonitor:
                             chat_id=user_id,
                             message_id=message_id,
                             text=success_text,
-                            reply_markup=keyboard
+                            reply_markup=keyboard,
+                            has_photo=has_photo,
                         )
                         logger.info(f"Задача {task_id} завершена, уведомление отправлено пользователю {user_id}")
                     except Exception as e:
@@ -229,7 +255,7 @@ class TaskMonitor:
                     # Ошибка загрузки
                     error_msg = error or "Неизвестная ошибка"
                     try:
-                        await self.bot.edit_message_text(
+                        await self._edit_message_safe(
                             chat_id=user_id,
                             message_id=message_id,
                             text=(
@@ -237,7 +263,8 @@ class TaskMonitor:
                                 f"📽️ {title}\n"
                                 f"💾 Размер: {size}\n\n"
                                 f"⚠️ {error_msg}"
-                            )
+                            ),
+                            has_photo=has_photo,
                         )
                         logger.warning(f"Задача {task_id} завершилась с ошибкой: {error_msg}")
                     except Exception as e:
@@ -1087,7 +1114,8 @@ async def handle_download(callback: CallbackQuery, state: FSMContext):
                     user_id=user_id,
                     title=title,
                     size=f"{size_value} {unit}",
-                    message_id=callback.message.message_id
+                    message_id=callback.message.message_id,
+                    has_photo=bool(callback.message.photo),
                 )
             else:
                 logger.warning("TaskMonitor не инициализирован, мониторинг не запущен")
@@ -1122,7 +1150,7 @@ async def handle_back_to_list(callback: CallbackQuery, state: FSMContext):
     list_state = list_state_cache.get(user_id)
     
     if not list_state:
-        await callback.message.edit_text("❌ Состояние списка не найдено.")
+        await edit_message_safe(callback.message, "❌ Состояние списка не найдено.")
         return
     
     # Получаем ID кинопаба из сохраненного состояния
@@ -1195,6 +1223,8 @@ async def handle_back_to_list(callback: CallbackQuery, state: FSMContext):
 
 async def on_startup():
     """Выполняется при запуске бота."""
+    if PROXY_URL:
+        logger.info("Прокси включён для Telegram API и RuTracker")
     logger.info("Бот запущен")
     validate_config()
 
@@ -1202,6 +1232,7 @@ async def on_startup():
 async def on_shutdown():
     """Выполняется при остановке бота."""
     logger.info("Бот остановлен")
+    await bot.session.close()
     await rutracker_client.close()
     await kinopub_client.close()
     await asyncio.to_thread(synology_client.close)
@@ -1246,7 +1277,7 @@ async def main():
                     return web.Response()
                 except Exception as e:
                     logger.error(f"Ошибка при обработке webhook: {e}", exc_info=True)
-                    return web.Response(status=500)
+                    return web.Response()
             return web.Response(status=404)
         
         app = web.Application()
