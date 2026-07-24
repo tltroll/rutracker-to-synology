@@ -12,18 +12,17 @@ if env_path.exists():
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
 # Опционально: URL для webhook (если не задан, используется polling)
 WEBHOOK_URL = os.getenv('WEBHOOK_URL', '')
-# Опционально: HTTP/SOCKS-прокси для Telegram API и RuTracker
+# Опционально: HTTP/SOCKS-прокси для Telegram API
 PROXY_URL = os.getenv('PROXY_URL', '')
 
-# Rutracker
-RUTRACKER_LOGIN = os.getenv('RUTRACKER_LOGIN', '')
-RUTRACKER_PASSWORD = os.getenv('RUTRACKER_PASSWORD', '')
-RUTRACKER_USER_AGENT = os.getenv('RUTRACKER_USER_AGENT', '')  # Опционально: кастомный User-Agent
+# Оркестратор подбора раздач (AI поверх Cursor SDK)
+ORCHESTRATOR_URL = os.getenv('ORCHESTRATOR_URL', 'http://127.0.0.1:8000')
+# Таймаут запроса к оркестратору, сек (агент может работать долго на сложных запросах)
+ORCHESTRATOR_TIMEOUT = int(os.getenv('ORCHESTRATOR_TIMEOUT', '300'))
 
-# Rutracker - параметры поиска и фильтрации
-RUTRACKER_MAX_PAGES = int(os.getenv('RUTRACKER_MAX_PAGES', '2'))
-RUTRACKER_SEARCH_CACHE_TTL = int(os.getenv('RUTRACKER_SEARCH_CACHE_TTL', '300'))
-RUTRACKER_MIN_SEEDERS = int(os.getenv('RUTRACKER_MIN_SEEDERS', '1'))
+# rutracker-mcp — сервис поиска и отдачи .torrent (GET /torrent/{id})
+RUTRACKER_MCP_URL = os.getenv('RUTRACKER_MCP_URL', 'http://127.0.0.1:8080/mcp')
+RUTRACKER_MCP_BEARER = os.getenv('RUTRACKER_MCP_BEARER', '')
 
 # Kinopub (не требует авторизации для поиска)
 
@@ -49,8 +48,8 @@ ALLOWED_USER_IDS = [
 # Проверка обязательных переменных
 REQUIRED_VARS = [
     'TELEGRAM_BOT_TOKEN',
-    'RUTRACKER_LOGIN',
-    'RUTRACKER_PASSWORD',
+    'ORCHESTRATOR_URL',
+    'RUTRACKER_MCP_URL',
     'SYNOLOGY_HOST',
     'SYNOLOGY_USERNAME',
     'SYNOLOGY_PASSWORD',

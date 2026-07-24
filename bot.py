@@ -2,29 +2,36 @@
 import asyncio
 import logging
 import re
+import signal
+from functools import partial
+from io import BytesIO
 from typing import Any, Awaitable, Callable
+from urllib.parse import parse_qs, urlsplit
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
 from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, 
-    TelegramObject, Update, InlineQuery, InlineQueryResultPhoto, 
-    InlineQueryResultArticle, InputTextMessageContent, InputMediaPhoto
+    Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+    TelegramObject, Update, InlineQuery,
+    InlineQueryResultArticle, InputTextMessageContent
 )
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-
-from py_rutracker.exceptions import RuTrackerAuthError, RuTrackerRequestError
+from aiogram.utils.chat_action import ChatActionSender
 
 from config import (
     TELEGRAM_BOT_TOKEN, validate_config, ALLOWED_USER_IDS, WEBHOOK_URL,
-    RUTRACKER_MIN_SEEDERS, PROXY_URL,
+    PROXY_URL,
+    DOWNLOAD_STATION_FOLDER_1080, DOWNLOAD_STATION_FOLDER_2160,
+    DOWNLOAD_STATION_FOLDER_SERIAL,
 )
-from rutracker_client import RutrackerSearchClient
+from orchestrator_client import OrchestratorClient, OrchestratorError
+from rutracker_mcp_client import RutrackerMCPClient, RutrackerMCPError
 from kinopub_client import KinopubSearchClient
 from synology_client import SynologyDownloadClient
-from utils import filter_torrents, extract_resolution, extract_movie_name, extract_year, resolution_to_icon, get_hdr_dv_icons
+from utils import extract_resolution
 
 # Настройка логирования
 logging.basicConfig(
@@ -77,27 +84,38 @@ dp.message.middleware(AccessControlMiddleware())
 dp.callback_query.middleware(AccessControlMiddleware())
 
 # Инициализация клиентов
-rutracker_client = RutrackerSearchClient()
+orchestrator_client = OrchestratorClient()
+rutracker_mcp_client = RutrackerMCPClient()
 kinopub_client = KinopubSearchClient()
 synology_client = SynologyDownloadClient()
 
 # Инициализация монитора задач (будет создан после инициализации bot)
 task_monitor = None
 
-# Временное хранилище данных о торрентах (user_id -> {torrent_id -> torrent_info})
-torrents_cache = {}
+# Сильные ссылки на фоновые задачи обработки webhook-апдейтов,
+# чтобы их не собрал сборщик мусора до завершения.
+_background_tasks: set[asyncio.Task] = set()
 
-# Хранилище состояния списка фильмов для возврата назад
-# (user_id -> {text: str, keyboard: InlineKeyboardMarkup, filtered_torrents: list})
-list_state_cache = {}
-
-# Кэш для хранения типа контента (movie/serial) по тексту запроса
+# Кэш типа контента (movie/serial/documovie) по нормализованному тексту запроса
 # (normalized_query -> type)
 content_type_cache = {}
 
-# Кэш для хранения ID кинопаба по тексту запроса
-# (normalized_query -> kinopub_id)
+# Кэш ID кинопаба по нормализованному тексту запроса (normalized_query -> kinopub_id)
 kinopub_id_cache = {}
+
+# Кэш года из Kinopub по нормализованному тексту запроса (normalized_query -> year)
+kinopub_year_cache = {}
+
+# Контекст активного уточняющего диалога (user_id -> {session_id, options, kinopub_id})
+clarify_cache = {}
+
+# Подтверждение загрузки: ждём, пока пользователь нажмёт «Скачать»
+# (user_id -> {"picks": list[dict]})
+confirm_cache = {}
+
+# Торрент/magnet, присланный пользователем напрямую: ждём, пока он выберет папку
+# (user_id -> {"kind": "file"|"magnet", "name": str, "data": bytes | "magnet": str})
+pending_torrent_cache = {}
 
 # Хранилище для мониторинга задач загрузки
 # (task_id -> {'user_id': int, 'title': str, 'size': str, 'message_id': int})
@@ -301,6 +319,18 @@ class TaskMonitor:
         if task_id in task_monitor_storage:
             del task_monitor_storage[task_id]
 
+    async def shutdown(self):
+        """Отменяет все активные задачи мониторинга и дожидается их завершения."""
+        tasks = list(self.monitoring_tasks.values())
+        if not tasks:
+            return
+        logger.info(f"Отмена {len(tasks)} активных задач мониторинга...")
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.monitoring_tasks.clear()
+        task_monitor_storage.clear()
+
 
 class SearchStates(StatesGroup):
     """Состояния FSM для поиска."""
@@ -322,214 +352,558 @@ async def cmd_start(message: Message):
         "Привет! Я бот для поиска и загрузки фильмов.\n\n"
         "Для поиска на Kinopub используйте inline режим:\n"
         "Нажмите кнопку ниже или начните вводить @ваш_бот название фильма\n\n"
-        "Или просто отправь название фильма для поиска на RuTracker.",
+        "Или просто отправь название фильма — лучшую раздачу подберёт AI.\n\n"
+        "Также можно прислать .torrent файлом или magnet-ссылкой — "
+        "спрошу папку и поставлю в очередь Download Station.",
         reply_markup=keyboard
     )
 
 
+def _normalize(text: str) -> str:
+    """Нормализует текст для поиска в кэшах Kinopub."""
+    return ' '.join(text.lower().split())
+
+
+def _clean_title(text: str) -> str:
+    """Убирает суффикс типа (' — фильм/сериал') и хвостовой год из текста запроса.
+
+    Год и тип передаются оркестратору отдельными подсказками, поэтому в названии они не
+    нужны (и для сериалов год вообще не должен попадать в поиск).
+    """
+    cleaned = re.sub(
+        r'\s*[—\-]\s*(фильм|сериал|документальный)\b.*$', '', text, flags=re.IGNORECASE
+    ).strip()
+    cleaned = re.sub(r'\s*[\(\[]?(?:19|20)\d{2}[\)\]]?\s*$', '', cleaned).strip()
+    return cleaned or text
+
+
+# Тип Kinopub -> тип для оркестратора (skill различает только фильм/сериал).
+_KIND_BY_CONTENT_TYPE = {"movie": "movie", "serial": "series", "documovie": "movie"}
+
+
 @dp.message(SearchStates.waiting_for_query)
 async def process_search_query(message: Message, state: FSMContext):
-    """Обработка поискового запроса."""
-    query = message.text.strip()
-    
-    if not query:
+    """Обработка поискового запроса: подбор лучшей раздачи через AI-оркестратор."""
+    raw = (message.text or "").strip()
+    await state.clear()
+
+    if not raw:
         await message.answer("Пожалуйста, введите название фильма.")
         return
-    
-    # Проверяем тип контента и ID кинопаба в кэше (для результатов из inline режима)
-    # Нормализуем запрос для поиска в кэше
-    normalized_query = ' '.join(query.lower().split())
-    content_type = content_type_cache.get(normalized_query)
-    kinopub_id = kinopub_id_cache.get(normalized_query)
-    
-    # Формируем поисковый запрос: для сериалов убираем год, для фильмов оставляем
-    search_query = query
-    if content_type == "serial":
-        # Для сериалов убираем год из запроса (если есть)
-        # Ищем год в конце строки (формат: "Название 1998" или "Название (1998)")
-        search_query = re.sub(r'\s*\(?\d{4}\)?\s*$', '', query).strip()
-        # Также убираем год, если он идет после названия через пробел
-        search_query = re.sub(r'\s+\d{4}\s*$', '', search_query).strip()
-    
-    # Отправляем сообщение о начале поиска
-    search_msg = await message.answer(f"🔍 Ищу фильм: {search_query}...")
-    
+
+    normalized = _normalize(raw)
+    content_type = content_type_cache.get(normalized)
+    kinopub_id = kinopub_id_cache.get(normalized)
+    year = kinopub_year_cache.get(normalized)
+
+    kind = _KIND_BY_CONTENT_TYPE.get(content_type) if content_type else None
+    title_query = _clean_title(raw)
+    # Если года из Kinopub нет — пробуем достать его из текста (для фильмов помогает).
+    if year is None:
+        m = re.search(r'\b(19|20)\d{2}\b', raw)
+        year = int(m.group(0)) if m else None
+
+    search_msg = await message.answer(f"🔎 Ищу лучшую раздачу: {title_query}...")
+    await _select_and_present(
+        search_msg,
+        user_id=message.from_user.id,
+        kinopub_id=kinopub_id,
+        query=title_query,
+        kind=kind,
+        year=year,
+    )
+
+
+# --- AI-подбор раздачи: оркестрация ответа и загрузка -----------------------
+
+async def _select_and_present(
+    base_message: Message,
+    *,
+    user_id: int,
+    kinopub_id,
+    query: str | None = None,
+    kind: str | None = None,
+    year: int | None = None,
+    session_id: str | None = None,
+    answer: str | None = None,
+):
+    """Вызывает оркестратор и показывает результат (ok / clarify / not_found)."""
     try:
-        # Выполняем поиск на RuTracker
-        torrents = await rutracker_client.search(search_query, limit=1000)
-        
-        if not torrents:
-            await search_msg.edit_text(
-                f"❌ По запросу '{search_query}' ничего не найдено на RuTracker."
+        async with ChatActionSender.typing(bot=bot, chat_id=base_message.chat.id):
+            res = await orchestrator_client.select(
+                query=query, kind=kind, year=year, session_id=session_id, answer=answer
             )
-            await state.clear()
-            return
-        
-        # Год берём из запроса только для фильмов (для сериалов он уже вырезан)
-        expected_year = extract_year(query) if content_type != "serial" else None
-        
-        # Фильтруем и приоритизируем результаты с учётом контекста из Kinopub
-        filtered_torrents = filter_torrents(
-            torrents,
-            max_results=15,
-            content_type=content_type,
-            expected_year=expected_year or None,
-            min_seeders=RUTRACKER_MIN_SEEDERS,
-        )
-        
-        if not filtered_torrents:
-            await search_msg.edit_text(
-                f"❌ Не найдено подходящих раздач для запроса '{search_query}'."
+    except OrchestratorError as e:
+        clarify_cache.pop(user_id, None)
+        if e.session_expired:
+            await edit_message_safe(
+                base_message, "⚠️ Уточняющий диалог устарел. Отправьте название ещё раз."
             )
-            await state.clear()
-            return
-        
-        # Сохраняем данные о торрентах во временное хранилище для использования при выборе
-        user_id = message.from_user.id
-        torrents_dict = {}
-        for torrent in filtered_torrents:
-            torrent_id = torrent.get('id')
-            torrent_data = torrent.copy()
-            # Определяем тип контента: сначала из кэша, затем по наличию "Сезон" в title
-            torrent_title = torrent.get('title', '')
-            if content_type:
-                torrent_data['content_type'] = content_type
-            elif re.search(r'\bСезон\b', torrent_title, re.IGNORECASE):
-                torrent_data['content_type'] = 'serial'
-            else:
-                torrent_data['content_type'] = 'movie'
-            # Сохраняем ID кинопаба, если он есть
-            if kinopub_id:
-                torrent_data['kinopub_id'] = kinopub_id
-            torrents_dict[torrent_id] = torrent_data
-        torrents_cache[user_id] = torrents_dict
-        
-        # Создаем клавиатуру с кнопками
-        keyboard_buttons = []
-        for torrent in filtered_torrents:
-            full_title = torrent.get('title', 'Без названия')
-            
-            # Извлекаем только название фильма (до первой скобки)
-            movie_name = extract_movie_name(full_title)
-            
-            year = extract_year(full_title)
-            resolution = extract_resolution(full_title)
-            hdr_dv_icons = get_hdr_dv_icons(full_title)
-            size_value = torrent.get('size_value')
-            unit = torrent.get('unit', '')
-
-            parts = [movie_name]
-            if year:
-                parts.append(str(year))
-            if resolution:
-                resolution_icon = resolution_to_icon(resolution)
-                if resolution_icon:
-                    parts.append(resolution_icon)
-            if hdr_dv_icons:
-                parts.append(hdr_dv_icons)
-            if size_value:
-                parts.append(f"{size_value} {unit}".strip())
-
-            button_text = ' '.join(parts)
-
-            callback_data = f"torrent_{torrent.get('id')}_{resolution}"
-            
-            keyboard_buttons.append([
-                InlineKeyboardButton(
-                    text=button_text,
-                    callback_data=callback_data
-                )
-            ])
-        
-        # Добавляем кнопку "Начать новый поиск" в конец списка
-        keyboard_buttons.append([
-            InlineKeyboardButton(
-                text="🔍 Начать новый поиск",
-                switch_inline_query_current_chat=""
-            )
-        ])
-        
-        keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
-        
-        list_text = (
-            f"✅ Найдено {len(filtered_torrents)} раздач на rutracker для '{search_query}':\n\n"
-            "Выберите раздачу для загрузки:"
-        )
-        
-        # Сохраняем состояние списка для возможности вернуться назад
-        list_state_cache[user_id] = {
-            'text': list_text,
-            'keyboard': keyboard,
-            'filtered_torrents': filtered_torrents,
-            'kinopub_id': kinopub_id  # Сохраняем ID кинопаба для отображения постера
-        }
-        
-        # Если есть ID кинопаба, отправляем постер вместе со списком
-        if kinopub_id:
-            logger.debug(f"Найден kinopub_id: {kinopub_id} для запроса '{normalized_query}'")
-            poster_url = kinopub_client.get_poster_url(kinopub_id, big=True)
-            logger.debug(f"URL постера: {poster_url}")
-            if poster_url:
-                try:
-                    # Удаляем сообщение о поиске и отправляем новое с постером
-                    await search_msg.delete()
-                    await bot.send_photo(
-                        chat_id=message.chat.id,
-                        photo=poster_url,
-                        caption=list_text,
-                        reply_markup=keyboard
-                    )
-                    logger.info(f"Постер успешно отправлен для kinopub_id: {kinopub_id}")
-                except Exception as e:
-                    logger.error(f"Не удалось отправить постер: {e}", exc_info=True)
-                    # Если не удалось отправить фото, отправляем текстовое сообщение
-                    await search_msg.edit_text(
-                        list_text,
-                        reply_markup=keyboard
-                    )
-            else:
-                logger.warning(f"URL постера не получен для kinopub_id: {kinopub_id}")
-                await search_msg.edit_text(
-                    list_text,
-                    reply_markup=keyboard
-                )
         else:
-            logger.debug(f"kinopub_id не найден в кэше для запроса '{normalized_query}'")
-            await search_msg.edit_text(
-                list_text,
-                reply_markup=keyboard
+            logger.error("Ошибка оркестратора: %s", e)
+            await edit_message_safe(base_message, f"❌ Не удалось подобрать раздачу: {e.detail}")
+        return
+    await _present_result(base_message, res, user_id=user_id, kinopub_id=kinopub_id)
+
+
+async def _present_result(base_message: Message, res: dict, *, user_id: int, kinopub_id):
+    """Разбирает ответ оркестратора и реагирует на статус."""
+    status = res.get("status")
+
+    if status == "clarify":
+        options = res.get("options") or []
+        if not options or not res.get("session_id"):
+            await edit_message_safe(
+                base_message, "🤔 Нужно уточнение, но варианты не получены. Попробуйте ещё раз."
             )
-        
-        await state.clear()
-        
-    except RuTrackerAuthError as e:
-        logger.error("Ошибка авторизации на RuTracker: %s", e, exc_info=True)
-        await search_msg.edit_text(
-            "❌ Ошибка авторизации на RuTracker. Проверьте логин и пароль в настройках."
+            return
+        clarify_cache[user_id] = {
+            "session_id": res["session_id"],
+            "options": options,
+            "kinopub_id": kinopub_id,
+        }
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=opt[:64], callback_data=f"clarify_{i}")]
+                for i, opt in enumerate(options)
+            ]
         )
-        await state.clear()
-    except RuTrackerRequestError as e:
-        logger.error("Сетевая ошибка при обращении к RuTracker: %s", e, exc_info=True)
-        await search_msg.edit_text(
-            "❌ Не удалось связаться с RuTracker. Попробуйте позже."
+        question = res.get("question") or "Уточните, что именно нужно:"
+        await edit_message_safe(base_message, f"❓ {question}", reply_markup=keyboard)
+        return
+
+    clarify_cache.pop(user_id, None)
+
+    if status == "not_found":
+        await edit_message_safe(
+            base_message, f"❌ {res.get('reason') or 'Подходящих раздач не найдено.'}"
         )
-        await state.clear()
+        return
+
+    result = res.get("result") or {}
+    picks = _extract_picks(result)
+    if not picks:
+        await edit_message_safe(base_message, "❌ Не удалось определить раздачу для скачивания.")
+        return
+    await _show_summary_and_confirm(
+        base_message, result, picks, user_id=user_id, kinopub_id=kinopub_id
+    )
+
+
+def _extract_picks(result: dict) -> list[dict]:
+    """Превращает ответ скилла в список раздач для скачивания."""
+    type_ = result.get("type")
+    title = result.get("title") or "Раздача"
+
+    if type_ == "series" and result.get("coverage") == "per_season":
+        picks = []
+        for season_item in result.get("seasons", []):
+            sid = season_item.get("id")
+            if not sid:
+                continue
+            season = season_item.get("season")
+            picks.append({
+                "id": str(sid),
+                "title": f"{title} — сезон {season}" if season else title,
+                "quality": season_item.get("quality", ""),
+                "is_series": True,
+            })
+        return picks
+
+    pid = result.get("id")
+    if not pid:
+        return []
+    return [{
+        "id": str(pid),
+        "title": title,
+        "quality": result.get("quality", ""),
+        "is_series": type_ == "series",
+    }]
+
+
+def _folder_for(pick: dict) -> str:
+    """Папка Download Station: сериалы — отдельно, фильмы — по разрешению."""
+    if pick["is_series"]:
+        return DOWNLOAD_STATION_FOLDER_SERIAL
+    if extract_resolution(pick["quality"]) == 2160:
+        return DOWNLOAD_STATION_FOLDER_2160
+    return DOWNLOAD_STATION_FOLDER_1080
+
+
+def _format_summary(result: dict, picks: list[dict]) -> str:
+    """Человекочитаемое описание выбора AI."""
+    reason = result.get("reason") or ""
+    if result.get("type") == "series" and result.get("coverage") == "per_season":
+        lines = ["✅ Подобрано по сезонам:"]
+        for pick in picks:
+            quality = f" [{pick['quality']}]" if pick["quality"] else ""
+            lines.append(f"• {pick['title']}{quality}")
+        if reason:
+            lines.append(f"\nℹ️ {reason}")
+        return "\n".join(lines)
+
+    pick = picks[0]
+    parts = [f"✅ Выбрана раздача:\n📽️ {result.get('title') or pick['title']}"]
+    if pick["quality"]:
+        parts.append(f"🎞️ {pick['quality']}")
+    if result.get("audio"):
+        parts.append(f"🔊 {result['audio']}")
+    if result.get("size"):
+        parts.append(f"💾 {result['size']}")
+    if reason:
+        parts.append(f"\nℹ️ {reason}")
+    return "\n".join(parts)
+
+
+async def _show_summary_and_confirm(
+    base_message: Message, result: dict, picks: list[dict], *, user_id: int, kinopub_id
+):
+    """Показывает итог выбора (с постером) и просит подтвердить загрузку.
+
+    Сама загрузка стартует только после нажатия «✅ Скачать» (см.
+    handle_confirm_download). Так пользователь успевает отменить, если ошибся
+    с названием.
+    """
+    chat_id = base_message.chat.id
+    summary = _format_summary(result, picks)
+    confirm_cache[user_id] = {"picks": picks}
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Скачать", callback_data="confirm_dl"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_dl"),
+    ]])
+
+    poster_url = (
+        kinopub_client.get_poster_url(kinopub_id, big=True) if kinopub_id else None
+    ) or result.get("img")
+    if poster_url:
+        try:
+            await base_message.delete()
+        except Exception:
+            pass
+        try:
+            await bot.send_photo(
+                chat_id=chat_id, photo=poster_url, caption=summary, reply_markup=keyboard
+            )
+        except Exception as e:
+            logger.warning(f"Не удалось отправить постер: {e}")
+            await bot.send_message(chat_id=chat_id, text=summary, reply_markup=keyboard)
+    else:
+        await edit_message_safe(base_message, summary, reply_markup=keyboard)
+
+
+async def _enqueue_and_monitor(
+    status_msg: Message,
+    *,
+    title: str,
+    folder: str,
+    user_id: int,
+    adder: Callable[[], Any],
+    size: str = "",
+    display_title: str | None = None,
+):
+    """Ставит задачу в Download Station и запускает мониторинг.
+
+    Args:
+        status_msg: сообщение бота, которое редактируем под статус.
+        title: название для уведомлений мониторинга.
+        folder: целевая папка Download Station.
+        user_id: ID пользователя Telegram.
+        adder: блокирующий вызов, возвращающий task_id (запускается в to_thread).
+        size: строка размера/качества для уведомлений (может быть пустой).
+        display_title: что показать в сообщении (по умолчанию = title).
+    """
+    display_title = display_title or title
+    try:
+        task_id = await asyncio.to_thread(adder)
     except Exception as e:
-        logger.error(f"Ошибка при поиске: {e}", exc_info=True)
-        await search_msg.edit_text(
-            f"❌ Произошла ошибка при поиске: {str(e)}"
+        logger.error(f"Ошибка добавления в Download Station: {e}", exc_info=True)
+        await status_msg.edit_text(f"❌ Ошибка при добавлении в Download Station: {e}")
+        return
+
+    if not task_id:
+        await status_msg.edit_text(f"❌ Не удалось добавить в Download Station: {display_title}")
+        return
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔍 Начать новый поиск", switch_inline_query_current_chat="")
+    ]])
+    await status_msg.edit_text(
+        f"✅ Добавлено в Download Station:\n"
+        f"📽️ {display_title}\n"
+        f"📁 {folder}\n\n"
+        f"⏳ Слежу за загрузкой...",
+        reply_markup=keyboard,
+    )
+
+    if task_monitor:
+        await task_monitor.start_monitoring(
+            task_id=task_id,
+            user_id=user_id,
+            title=title,
+            size=size,
+            message_id=status_msg.message_id,
+            has_photo=False,
         )
-        await state.clear()
+    else:
+        logger.warning("TaskMonitor не инициализирован, мониторинг не запущен")
+
+
+async def _download_one(chat_id: int, pick: dict, user_id: int):
+    """Скачивает .torrent через rutracker-mcp и добавляет в Download Station."""
+    quality = f" [{pick['quality']}]" if pick["quality"] else ""
+    status_msg = await bot.send_message(
+        chat_id=chat_id, text=f"⏳ Добавляю в Download Station: {pick['title']}{quality}"
+    )
+
+    try:
+        torrent_data = await rutracker_mcp_client.download_torrent(pick["id"])
+    except RutrackerMCPError as e:
+        await status_msg.edit_text(f"❌ Не удалось скачать .torrent: {e}")
+        return
+
+    folder = _folder_for(pick)
+    await _enqueue_and_monitor(
+        status_msg,
+        title=pick["title"],
+        display_title=f"{pick['title']}{quality}",
+        folder=folder,
+        user_id=user_id,
+        size=pick["quality"],
+        adder=partial(synology_client.add_torrent_file, torrent_data, folder, "high"),
+    )
+
+
+@dp.callback_query(F.data.startswith("clarify_"))
+async def handle_clarify_choice(callback: CallbackQuery, state: FSMContext):
+    """Ответ пользователя на уточняющий вопрос AI — продолжаем тот же диалог."""
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Не удалось ответить на callback: {e}")
+
+    user_id = callback.from_user.id
+    ctx = clarify_cache.get(user_id)
+    if not ctx:
+        await edit_message_safe(callback.message, "⚠️ Уточнение устарело. Отправьте название ещё раз.")
+        return
+
+    try:
+        idx = int(callback.data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        return
+
+    options = ctx.get("options") or []
+    if idx >= len(options):
+        await edit_message_safe(callback.message, "⚠️ Вариант не найден. Отправьте название ещё раз.")
+        return
+
+    answer = options[idx]
+    await edit_message_safe(callback.message, f"🔎 Уточняю: {answer}...")
+    await _select_and_present(
+        callback.message,
+        user_id=user_id,
+        kinopub_id=ctx.get("kinopub_id"),
+        session_id=ctx.get("session_id"),
+        answer=answer,
+    )
+
+
+@dp.callback_query(F.data == "confirm_dl")
+async def handle_confirm_download(callback: CallbackQuery):
+    """Пользователь подтвердил выбор AI — запускаем загрузку всех раздач."""
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Не удалось ответить на callback: {e}")
+
+    user_id = callback.from_user.id
+    # pop защищает от повторного нажатия: во второй раз ctx уже не будет
+    ctx = confirm_cache.pop(user_id, None)
+    if not ctx:
+        await edit_message_safe(callback.message, "⚠️ Запрос устарел. Отправьте название ещё раз.")
+        return
+
+    # Убираем кнопки у итогового сообщения, чтобы не нажали повторно
+    await edit_message_safe(callback.message, "⏳ Запускаю загрузку...")
+
+    chat_id = callback.message.chat.id
+    for pick in ctx["picks"]:
+        await _download_one(chat_id, pick, user_id)
+
+
+@dp.callback_query(F.data == "cancel_dl")
+async def handle_cancel_download(callback: CallbackQuery):
+    """Пользователь отменил загрузку (например, ошибся с названием)."""
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Не удалось ответить на callback: {e}")
+
+    confirm_cache.pop(callback.from_user.id, None)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔍 Начать новый поиск", switch_inline_query_current_chat="")
+    ]])
+    await edit_message_safe(
+        callback.message, "❌ Отменено. Можно начать новый поиск.", reply_markup=keyboard
+    )
+
+
+# --- Приём .torrent файлов и magnet-ссылок напрямую от пользователя ----------
+
+# Суффикс callback_data выбора папки -> константа папки Download Station.
+_FOLDER_BY_SUFFIX = {
+    "1080": DOWNLOAD_STATION_FOLDER_1080,
+    "2160": DOWNLOAD_STATION_FOLDER_2160,
+    "serial": DOWNLOAD_STATION_FOLDER_SERIAL,
+}
+
+
+def _folder_choice_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура выбора папки для присланного торрента/magnet."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🎬 1080p", callback_data="tfolder_1080"),
+            InlineKeyboardButton(text="📺 2160p", callback_data="tfolder_2160"),
+        ],
+        [InlineKeyboardButton(text="📺 Сериалы", callback_data="tfolder_serial")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="tcancel")],
+    ])
+
+
+@dp.message(F.document)
+async def handle_torrent_document(message: Message):
+    """Принимает .torrent файлом и предлагает выбрать папку для постановки в очередь."""
+    document = message.document
+    file_name = document.file_name or ""
+    is_torrent = (
+        file_name.lower().endswith(".torrent")
+        or document.mime_type == "application/x-bittorrent"
+    )
+    if not is_torrent:
+        await message.answer("❌ Поддерживаются только .torrent файлы.")
+        return
+
+    # Лимит Bot API на скачивание файла ботом — 20 МБ; реальные .torrent куда меньше.
+    if document.file_size and document.file_size > 20 * 1024 * 1024:
+        await message.answer("❌ Файл слишком большой (> 20 МБ).")
+        return
+
+    try:
+        buf = BytesIO()
+        await bot.download(document, destination=buf)
+        data = buf.getvalue()
+    except Exception as e:
+        logger.error(f"Не удалось скачать .torrent из Telegram: {e}", exc_info=True)
+        await message.answer("❌ Не удалось получить файл. Попробуйте ещё раз.")
+        return
+
+    if not data:
+        await message.answer("❌ Пустой .torrent файл.")
+        return
+
+    name = re.sub(r"\.torrent$", "", file_name, flags=re.IGNORECASE).strip() or "Торрент"
+    pending_torrent_cache[message.from_user.id] = {
+        "kind": "file", "name": name, "data": data,
+    }
+    await message.answer(
+        f"📥 Получен торрент: {name}\n\nКуда поставить в очередь?",
+        reply_markup=_folder_choice_keyboard(),
+    )
+
+
+@dp.message(F.text.startswith("magnet:"))
+async def handle_magnet_link(message: Message):
+    """Принимает magnet-ссылку текстом и предлагает выбрать папку."""
+    magnet = (message.text or "").strip()
+    # display name (dn) из magnet — для заголовка; иначе общий фолбэк.
+    name = "Magnet-ссылка"
+    try:
+        dn = parse_qs(urlsplit(magnet).query).get("dn")
+        if dn and dn[0].strip():
+            name = dn[0].strip()
+    except Exception:
+        pass
+    pending_torrent_cache[message.from_user.id] = {
+        "kind": "magnet", "name": name, "magnet": magnet,
+    }
+    await message.answer(
+        f"🧲 Получена magnet-ссылка: {name}\n\nКуда поставить в очередь?",
+        reply_markup=_folder_choice_keyboard(),
+    )
+
+
+@dp.callback_query(F.data.startswith("tfolder_"))
+async def handle_torrent_folder_choice(callback: CallbackQuery):
+    """Пользователь выбрал папку для присланного торрента/magnet — ставим в очередь."""
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Не удалось ответить на callback: {e}")
+
+    user_id = callback.from_user.id
+    # pop защищает от повторного нажатия: во второй раз ctx уже не будет
+    ctx = pending_torrent_cache.pop(user_id, None)
+    if not ctx:
+        await edit_message_safe(
+            callback.message, "⚠️ Запрос устарел. Пришлите файл или ссылку ещё раз."
+        )
+        return
+
+    suffix = callback.data.split("_", 1)[1]
+    folder = _FOLDER_BY_SUFFIX.get(suffix)
+    if folder is None:
+        await edit_message_safe(callback.message, "⚠️ Неизвестная папка.")
+        return
+
+    await edit_message_safe(callback.message, "⏳ Добавляю в Download Station...")
+
+    if ctx["kind"] == "magnet":
+        adder = partial(synology_client.add_torrent_url, ctx["magnet"], folder, "high")
+    else:
+        adder = partial(synology_client.add_torrent_file, ctx["data"], folder, "high")
+
+    await _enqueue_and_monitor(
+        callback.message,
+        title=ctx["name"],
+        folder=folder,
+        user_id=user_id,
+        adder=adder,
+    )
+
+
+@dp.callback_query(F.data == "tcancel")
+async def handle_torrent_cancel(callback: CallbackQuery):
+    """Отмена постановки присланного торрента/magnet."""
+    try:
+        await callback.answer()
+    except Exception as e:
+        logger.debug(f"Не удалось ответить на callback: {e}")
+    pending_torrent_cache.pop(callback.from_user.id, None)
+    await edit_message_safe(callback.message, "❌ Отменено.")
+
+
+async def _answer_inline_safe(inline_query: InlineQuery, **kwargs):
+    """Отвечает на inline-запрос, тихо проглатывая протухший/невалидный query_id.
+
+    Если запрос был вытеснен новым (пока шёл поиск), Telegram отвечает
+    "query is too old / invalid" — делать тут уже нечего, поэтому логируем на debug.
+    """
+    try:
+        await inline_query.answer(**kwargs)
+    except TelegramBadRequest as e:
+        logger.debug(f"Не удалось ответить на inline-запрос (устарел): {e}")
 
 
 @dp.inline_query()
 async def handle_inline_query(inline_query: InlineQuery):
     """Обработчик inline запросов для поиска на Kinopub."""
     query = inline_query.query.strip()
-    
+
     # Если запрос пустой или слишком короткий, не ищем
     if not query or len(query) < 2:
-        await inline_query.answer(
+        await _answer_inline_safe(
+            inline_query,
             results=[],
             switch_pm_text="Введите название фильма для поиска",
             switch_pm_parameter="help"
@@ -541,7 +915,8 @@ async def handle_inline_query(inline_query: InlineQuery):
         results = await kinopub_client.search(query, limit=20)
         
         if not results:
-            await inline_query.answer(
+            await _answer_inline_safe(
+                inline_query,
                 results=[],
                 cache_time=1
             )
@@ -574,23 +949,24 @@ async def handle_inline_query(inline_query: InlineQuery):
             year_match = re.search(r'\((\d{4})\)', title)
             year = year_match.group(1) if year_match else None
             
-            # Формируем текст сообщения: только название и год (без ID)
-            # При выборе этого результата сообщение отправится в чат и автоматически выполнится поиск на RuTracker
-            # Для фильмов добавляем год, для сериалов - только название
+            # Текст сообщения, который отправится в чат при выборе результата.
+            # Добавляем тип (а для фильмов — и год): так AI реже переспрашивает.
+            # Для сериалов год НЕ вставляем (сезоны выходят в разные годы).
             if item_type == "serial":
-                # Для сериалов не добавляем год
-                message_text = movie_name
+                message_text = f"{movie_name} — сериал"
+            elif item_type == "documovie":
+                message_text = f"{movie_name} ({year}) — документальный" if year else f"{movie_name} — документальный"
             elif year:
-                # Для фильмов добавляем год
-                message_text = f"{movie_name} {year}"
+                message_text = f"{movie_name} ({year}) — фильм"
             else:
-                message_text = movie_name
-            
-            # Сохраняем тип контента и ID кинопаба в кэш для использования при поиске на rutracker
-            # Нормализуем текст для поиска (убираем лишние пробелы, приводим к нижнему регистру)
+                message_text = f"{movie_name} — фильм"
+
+            # Кэшируем тип/ID/год по нормализованному тексту сообщения (это ключ при поиске).
             normalized_query = ' '.join(message_text.lower().split())
             content_type_cache[normalized_query] = item_type
             kinopub_id_cache[normalized_query] = item_id
+            if year:
+                kinopub_year_cache[normalized_query] = int(year)
             
             # Используем InlineQueryResultArticle с миниатюрой для отображения постера слева и текста справа
             # Кнопка не нужна - при выборе результата сообщение автоматически отправится и выполнится поиск
@@ -606,14 +982,16 @@ async def handle_inline_query(inline_query: InlineQuery):
                 )
             )
         
-        await inline_query.answer(
+        await _answer_inline_safe(
+            inline_query,
             results=inline_results,
             cache_time=60  # Кэшируем результаты на 60 секунд
         )
-        
+
     except Exception as e:
         logger.error(f"Ошибка при inline поиске на Kinopub: {e}", exc_info=True)
-        await inline_query.answer(
+        await _answer_inline_safe(
+            inline_query,
             results=[],
             cache_time=1
         )
@@ -628,237 +1006,6 @@ async def handle_text_message(message: Message, state: FSMContext):
         # Если не в состоянии ожидания, устанавливаем состояние и обрабатываем
         await state.set_state(SearchStates.waiting_for_query)
     await process_search_query(message, state)
-
-
-@dp.callback_query(F.data.startswith("rutracker_search_"))
-async def handle_rutracker_search_from_kinopub(callback: CallbackQuery, state: FSMContext):
-    """Обработчик кнопки поиска на RuTracker из результатов Kinopub."""
-    try:
-        await callback.answer()
-    except Exception as e:
-        # Игнорируем ошибки при ответе на callback
-        logger.debug(f"Не удалось ответить на callback: {e}")
-    
-    # Извлекаем ID из callback_data
-    kinopub_id = callback.data.replace("rutracker_search_", "")
-    
-    # Получаем текст сообщения (название фильма и год)
-    message_text = callback.message.caption or callback.message.text or ""
-    
-    # Текст уже содержит только название и год (без эмодзи и ID)
-    # Просто убираем возможные лишние пробелы
-    query = message_text.strip()
-    
-    if not query:
-        await callback.message.edit_text("❌ Не удалось извлечь название фильма.")
-        return
-    
-    # Проверяем тип контента и ID кинопаба в кэше (для результатов из inline режима)
-    # Нормализуем запрос для поиска в кэше
-    normalized_query = ' '.join(query.lower().split())
-    content_type = content_type_cache.get(normalized_query)
-    kinopub_id = kinopub_id_cache.get(normalized_query)
-    
-    # Формируем поисковый запрос: для сериалов убираем год, для фильмов оставляем
-    search_query = query
-    if content_type == "serial":
-        # Для сериалов убираем год из запроса (если есть)
-        # Ищем год в конце строки (формат: "Название 1998" или "Название (1998)")
-        search_query = re.sub(r'\s*\(?\d{4}\)?\s*$', '', query).strip()
-        # Также убираем год, если он идет после названия через пробел
-        search_query = re.sub(r'\s+\d{4}\s*$', '', search_query).strip()
-    
-    # Редактируем сообщение, показывая процесс поиска
-    await callback.message.edit_caption(
-        f"⏳ Ищу '{search_query}' на RuTracker...",
-        reply_markup=None
-    )
-    
-    try:
-        # Выполняем поиск на RuTracker
-        torrents = await rutracker_client.search(search_query, limit=1000)
-        
-        if not torrents:
-            await callback.message.edit_caption(
-                f"❌ По запросу '{search_query}' ничего не найдено на RuTracker."
-            )
-            return
-        
-        # Год берём из исходного запроса только для фильмов
-        expected_year = extract_year(query) if content_type != "serial" else None
-        
-        # Фильтруем и приоритизируем результаты с учётом контекста из Kinopub
-        filtered_torrents = filter_torrents(
-            torrents,
-            max_results=15,
-            content_type=content_type,
-            expected_year=expected_year or None,
-            min_seeders=RUTRACKER_MIN_SEEDERS,
-        )
-        
-        if not filtered_torrents:
-            await callback.message.edit_caption(
-                f"❌ Не найдено подходящих раздач для запроса '{search_query}'."
-            )
-            return
-        
-        # Сохраняем данные о торрентах во временное хранилище
-        user_id = callback.from_user.id
-        torrents_dict = {}
-        for torrent in filtered_torrents:
-            torrent_id = torrent.get('id')
-            torrent_data = torrent.copy()
-            # Определяем тип контента: сначала из кэша, затем по наличию "Сезон" в title
-            torrent_title = torrent.get('title', '')
-            if content_type:
-                torrent_data['content_type'] = content_type
-            elif re.search(r'\bСезон\b', torrent_title, re.IGNORECASE):
-                torrent_data['content_type'] = 'serial'
-            else:
-                torrent_data['content_type'] = 'movie'
-            # Сохраняем ID кинопаба, если он есть
-            if kinopub_id:
-                torrent_data['kinopub_id'] = kinopub_id
-            torrents_dict[torrent_id] = torrent_data
-        torrents_cache[user_id] = torrents_dict
-        
-        # Создаем клавиатуру с кнопками
-        keyboard_buttons = []
-        for torrent in filtered_torrents:
-            full_title = torrent.get('title', 'Без названия')
-            movie_name = extract_movie_name(full_title)
-            year = extract_year(full_title)
-            resolution = extract_resolution(full_title)
-            hdr_dv_icons = get_hdr_dv_icons(full_title)
-            
-            size_value = torrent.get('size_value')
-            unit = torrent.get('unit', '')
-
-            parts = [movie_name]
-            if year:
-                parts.append(str(year))
-            if resolution:
-                resolution_icon = resolution_to_icon(resolution)
-                if resolution_icon:
-                    parts.append(resolution_icon)
-            if hdr_dv_icons:
-                parts.append(hdr_dv_icons)
-            if size_value:
-                parts.append(f"{size_value} {unit}".strip())
-
-            button_text = ' '.join(parts)
-            callback_data = f"torrent_{torrent.get('id')}_{resolution}"
-            
-            keyboard_buttons.append([
-                InlineKeyboardButton(
-                    text=button_text,
-                    callback_data=callback_data
-                )
-            ])
-        
-        # Добавляем кнопку "Начать новый поиск" в конец списка
-        keyboard_buttons.append([
-            InlineKeyboardButton(
-                text="🔍 Начать новый поиск",
-                switch_inline_query_current_chat=""
-            )
-        ])
-        
-        keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
-        
-        list_text = (
-            f"✅ Найдено {len(filtered_torrents)} раздач на RuTracker для '{search_query}':\n\n"
-            "Выберите раздачу для загрузки:"
-        )
-        
-        # Сохраняем состояние списка
-        list_state_cache[user_id] = {
-            'text': list_text,
-            'keyboard': keyboard,
-            'filtered_torrents': filtered_torrents,
-            'kinopub_id': kinopub_id  # Сохраняем ID кинопаба для отображения постера
-        }
-        
-        # Обновляем сообщение с результатами
-        # Если есть ID кинопаба, показываем постер
-        if kinopub_id:
-            poster_url = kinopub_client.get_poster_url(kinopub_id, big=True)
-            if poster_url:
-                try:
-                    # Если сообщение уже содержит фото, редактируем его
-                    if callback.message.photo:
-                        await callback.message.edit_media(
-                            media=InputMediaPhoto(
-                                media=poster_url,
-                                caption=list_text
-                            ),
-                            reply_markup=keyboard
-                        )
-                    else:
-                        # Если сообщение текстовое, отправляем новое с фото
-                        # Не удаляем старое сообщение, чтобы не нарушать callback
-                        chat_id = callback.message.chat.id
-                        sent_message = await bot.send_photo(
-                            chat_id=chat_id,
-                            photo=poster_url,
-                            caption=list_text,
-                            reply_markup=keyboard
-                        )
-                        # Старое сообщение оставляем, чтобы callback оставался валидным
-                        # Пользователь увидит новое сообщение с постером
-                except Exception as e:
-                    logger.warning(f"Не удалось отправить постер: {e}")
-                    # Если не удалось отправить фото, отправляем текстовое сообщение
-                    if callback.message.photo:
-                        await callback.message.edit_caption(
-                            caption=list_text,
-                            reply_markup=keyboard
-                        )
-                    else:
-                        await callback.message.edit_text(
-                            list_text,
-                            reply_markup=keyboard
-                        )
-            else:
-                # Если URL постера не получен, отправляем текстовое сообщение
-                if callback.message.photo:
-                    await callback.message.edit_caption(
-                        caption=list_text,
-                        reply_markup=keyboard
-                    )
-                else:
-                    await callback.message.edit_text(
-                        list_text,
-                        reply_markup=keyboard
-                    )
-        else:
-            # Если нет ID кинопаба, отправляем текстовое сообщение
-            if callback.message.photo:
-                await callback.message.edit_caption(
-                    caption=list_text,
-                    reply_markup=keyboard
-                )
-            else:
-                await callback.message.edit_text(
-                    list_text,
-                    reply_markup=keyboard
-                )
-            
-    except RuTrackerAuthError as e:
-        logger.error("Ошибка авторизации на RuTracker: %s", e, exc_info=True)
-        await callback.message.edit_caption(
-            "❌ Ошибка авторизации на RuTracker. Проверьте логин и пароль в настройках."
-        )
-    except RuTrackerRequestError as e:
-        logger.error("Сетевая ошибка при обращении к RuTracker: %s", e, exc_info=True)
-        await callback.message.edit_caption(
-            "❌ Не удалось связаться с RuTracker. Попробуйте позже."
-        )
-    except Exception as e:
-        logger.error(f"Ошибка при поиске на RuTracker: {e}", exc_info=True)
-        await callback.message.edit_caption(
-            f"❌ Произошла ошибка при поиске: {str(e)}"
-        )
 
 
 async def edit_message_safe(message: Message, text: str, reply_markup=None):
@@ -892,361 +1039,71 @@ async def edit_message_safe(message: Message, text: str, reply_markup=None):
             pass
 
 
-@dp.callback_query(F.data.startswith("torrent_"))
-async def handle_torrent_selection(callback: CallbackQuery, state: FSMContext):
-    """Обработчик выбора торрента - показывает детали фильма."""
-    try:
-        await callback.answer()
-    except Exception as e:
-        # Игнорируем ошибки при ответе на callback (например, если сообщение было удалено)
-        logger.debug(f"Не удалось ответить на callback: {e}")
-    
-    # Парсим callback_data: torrent_ID_RESOLUTION
-    parts = callback.data.replace("torrent_", "").split("_")
-    torrent_id = parts[0]
-    try:
-        resolution = int(parts[1]) if len(parts) > 1 and parts[1] else 1080
-    except (ValueError, IndexError):
-        resolution = 1080  # По умолчанию
-    
-    # Получаем данные о торренте из временного хранилища
-    user_id = callback.from_user.id
-    torrents_data = torrents_cache.get(user_id, {})
-    torrent_info = torrents_data.get(torrent_id, {})
-    
-    if not torrent_info:
-        await edit_message_safe(callback.message, "❌ Информация о торренте не найдена.")
-        return
-    
-    # Получаем title и size
-    title = torrent_info.get('title', 'Неизвестно')
-    size_value = torrent_info.get('size_value', 0)
-    unit = torrent_info.get('unit', '')
-    
-    # Получаем ID кинопаба для постера
-    kinopub_id = torrent_info.get('kinopub_id')
-    
-    # Формируем текст с деталями фильма
-    details_text = (
-        f"📽️ {title}\n\n"
-        f"💾 Размер: {size_value} {unit}"
-    )
-    
-    # Создаем клавиатуру с кнопками "Скачать" и "Назад"
-    keyboard_buttons = [
-        [
-            InlineKeyboardButton(
-                text="⬇️ Скачать",
-                callback_data=f"download_{torrent_id}_{resolution}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⬅️ Назад",
-                callback_data="back_to_list"
-            )
-        ]
-    ]
-    keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
-    
-    # Если есть ID кинопаба, отправляем постер
-    if kinopub_id:
-        poster_url = kinopub_client.get_poster_url(kinopub_id, big=True)
-        if poster_url:
-            try:
-                # Если сообщение уже содержит фото, редактируем его
-                if callback.message.photo:
-                    await callback.message.edit_media(
-                        media=InputMediaPhoto(
-                            media=poster_url,
-                            caption=details_text
-                        ),
-                        reply_markup=keyboard
-                    )
-                else:
-                    # Если сообщение текстовое, отправляем новое сообщение с фото
-                    # В aiogram нельзя заменить текстовое сообщение на медиа через edit_media
-                    chat_id = callback.message.chat.id
-                    sent_message = await bot.send_photo(
-                        chat_id=chat_id,
-                        photo=poster_url,
-                        caption=details_text,
-                        reply_markup=keyboard
-                    )
-                    # Не удаляем старое сообщение, чтобы не нарушать callback
-                    # Пользователь увидит новое сообщение с постером
-            except Exception as e:
-                # Если не удалось отправить фото, отправляем текстовое сообщение
-                logger.warning(f"Не удалось отправить постер: {e}")
-                try:
-                    await callback.message.edit_text(
-                        details_text,
-                        reply_markup=keyboard
-                    )
-                except Exception:
-                    # Если и редактирование не удалось, отправляем новое сообщение
-                    await callback.message.answer(
-                        details_text,
-                        reply_markup=keyboard
-                    )
-        else:
-            # Если URL постера не получен, отправляем текстовое сообщение
-            await callback.message.edit_text(
-                details_text,
-                reply_markup=keyboard
-            )
-    else:
-        # Если нет ID кинопаба, отправляем текстовое сообщение
-        await callback.message.edit_text(
-            details_text,
-            reply_markup=keyboard
-        )
-
-
-@dp.callback_query(F.data.startswith("download_"))
-async def handle_download(callback: CallbackQuery, state: FSMContext):
-    """Обработчик кнопки 'Скачать' - отправляет торрент в Download Station."""
-    try:
-        await callback.answer()
-    except Exception as e:
-        # Игнорируем ошибки при ответе на callback
-        logger.debug(f"Не удалось ответить на callback: {e}")
-    
-    # Парсим callback_data: download_ID_RESOLUTION
-    parts = callback.data.replace("download_", "").split("_")
-    torrent_id = parts[0]
-    try:
-        resolution = int(parts[1]) if len(parts) > 1 and parts[1] else 1080
-    except (ValueError, IndexError):
-        resolution = 1080  # По умолчанию
-    
-    # Получаем данные о торренте из временного хранилища
-    user_id = callback.from_user.id
-    torrents_data = torrents_cache.get(user_id, {})
-    torrent_info = torrents_data.get(torrent_id, {})
-    
-    if not torrent_info:
-        await edit_message_safe(callback.message, "❌ Информация о торренте не найдена.")
-        return
-    
-    # Получаем title и size
-    title = torrent_info.get('title', 'Неизвестно')
-    size_value = torrent_info.get('size_value', 0)
-    unit = torrent_info.get('unit', '')
-    
-    # Редактируем сообщение, показывая процесс загрузки
-    loading_text = (
-        f"⏳ Скачиваю торрент и добавляю в Download Station...\n\n"
-        f"📽️ {title}\n"
-        f"💾 Размер: {size_value} {unit}"
-    )
-    await edit_message_safe(callback.message, loading_text)
-    
-    try:
-        # Скачиваем торрент-файл
-        torrent_data = await rutracker_client.download_torrent(torrent_id)
-        
-        if not torrent_data:
-            error_text = (
-                f"❌ Не удалось скачать торрент-файл.\n\n"
-                f"📽️ {title}\n"
-                f"💾 Размер: {size_value} {unit}"
-            )
-            await edit_message_safe(callback.message, error_text)
-            return
-        
-        # Определяем папку назначения в зависимости от типа контента и разрешения
-        from config import (
-            DOWNLOAD_STATION_FOLDER_1080, 
-            DOWNLOAD_STATION_FOLDER_2160,
-            DOWNLOAD_STATION_FOLDER_SERIAL
-        )
-        
-        # Получаем тип контента из информации о торренте
-        content_type = torrent_info.get('content_type')
-        
-        # Если тип контента не определен, пытаемся определить по названию
-        if not content_type:
-            # Проверяем наличие слова "Сезон" в названии
-            if re.search(r'\bСезон\b', title, re.IGNORECASE):
-                content_type = 'serial'
-            else:
-                content_type = 'movie'
-        
-        # Для сериалов используем одну папку независимо от разрешения
-        if content_type == 'serial':
-            destination_folder = DOWNLOAD_STATION_FOLDER_SERIAL
-        else:
-            # Для фильмов разделяем по разрешению
-            destination_folder = DOWNLOAD_STATION_FOLDER_2160 if resolution == 2160 else DOWNLOAD_STATION_FOLDER_1080
-        
-        # Добавляем торрент в Download Station через to_thread, чтобы не
-        # блокировать event loop aiogram во время HTTP-запроса к NAS
-        task_id = await asyncio.to_thread(
-            synology_client.add_torrent_file,
-            torrent_data,
-            destination_folder,
-            "high",
-        )
-        
-        if task_id:
-            # Создаем клавиатуру с кнопкой "Начать новый поиск"
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(
-                    text="🔍 Начать новый поиск",
-                    switch_inline_query_current_chat=""
-                )
-            ]])
-            
-            success_text = (
-                f"✅ Торрент успешно добавлен в Download Station!\n\n"
-                f"📽️ {title}\n"
-                f"💾 Размер: {size_value} {unit}\n"
-                f"📁 Папка: {destination_folder}\n\n"
-                f"⏳ Начинаю мониторинг загрузки..."
-            )
-            await edit_message_safe(callback.message, success_text, reply_markup=keyboard)
-            
-            # Запускаем мониторинг задачи
-            if task_monitor:
-                await task_monitor.start_monitoring(
-                    task_id=task_id,
-                    user_id=user_id,
-                    title=title,
-                    size=f"{size_value} {unit}",
-                    message_id=callback.message.message_id,
-                    has_photo=bool(callback.message.photo),
-                )
-            else:
-                logger.warning("TaskMonitor не инициализирован, мониторинг не запущен")
-        else:
-            error_text = (
-                f"❌ Не удалось добавить торрент в Download Station.\n\n"
-                f"📽️ {title}\n"
-                f"💾 Размер: {size_value} {unit}"
-            )
-            await edit_message_safe(callback.message, error_text)
-            
-    except Exception as e:
-        logger.error(f"Ошибка при обработке торрента: {e}", exc_info=True)
-        error_text = (
-            f"❌ Произошла ошибка: {str(e)}\n\n"
-            f"📽️ {title}\n"
-            f"💾 Размер: {size_value} {unit}"
-        )
-        await edit_message_safe(callback.message, error_text)
-
-
-@dp.callback_query(F.data == "back_to_list")
-async def handle_back_to_list(callback: CallbackQuery, state: FSMContext):
-    """Обработчик кнопки 'Назад' - возвращает к списку фильмов."""
-    try:
-        await callback.answer()
-    except Exception as e:
-        # Игнорируем ошибки при ответе на callback
-        logger.debug(f"Не удалось ответить на callback: {e}")
-    
-    user_id = callback.from_user.id
-    list_state = list_state_cache.get(user_id)
-    
-    if not list_state:
-        await edit_message_safe(callback.message, "❌ Состояние списка не найдено.")
-        return
-    
-    # Получаем ID кинопаба из сохраненного состояния
-    kinopub_id = list_state.get('kinopub_id')
-    
-    # Восстанавливаем список фильмов
-    # Если есть ID кинопаба, показываем постер
-    if kinopub_id:
-        poster_url = kinopub_client.get_poster_url(kinopub_id, big=True)
-        if poster_url:
-            try:
-                # Если сообщение уже содержит фото, редактируем его
-                if callback.message.photo:
-                    await callback.message.edit_media(
-                        media=InputMediaPhoto(
-                            media=poster_url,
-                            caption=list_state['text']
-                        ),
-                        reply_markup=list_state['keyboard']
-                    )
-                else:
-                    # Если сообщение текстовое, отправляем новое с фото
-                    chat_id = callback.message.chat.id
-                    sent_message = await bot.send_photo(
-                        chat_id=chat_id,
-                        photo=poster_url,
-                        caption=list_state['text'],
-                        reply_markup=list_state['keyboard']
-                    )
-                    # Не удаляем старое сообщение, чтобы не нарушать callback
-                    # Пользователь увидит новое сообщение с постером
-            except Exception as e:
-                logger.warning(f"Не удалось отправить постер при возврате назад: {e}")
-                # Если не удалось отправить фото, отправляем текстовое сообщение
-                if callback.message.photo:
-                    await callback.message.edit_caption(
-                        caption=list_state['text'],
-                        reply_markup=list_state['keyboard']
-                    )
-                else:
-                    await callback.message.edit_text(
-                        list_state['text'],
-                        reply_markup=list_state['keyboard']
-                    )
-        else:
-            # Если URL постера не получен, отправляем текстовое сообщение
-            if callback.message.photo:
-                await callback.message.edit_caption(
-                    caption=list_state['text'],
-                    reply_markup=list_state['keyboard']
-                )
-            else:
-                await callback.message.edit_text(
-                    list_state['text'],
-                    reply_markup=list_state['keyboard']
-                )
-    else:
-        # Если нет ID кинопаба, отправляем текстовое сообщение
-        if callback.message.photo:
-            await callback.message.edit_caption(
-                caption=list_state['text'],
-                reply_markup=list_state['keyboard']
-            )
-        else:
-            await callback.message.edit_text(
-                list_state['text'],
-                reply_markup=list_state['keyboard']
-            )
-
-
 async def on_startup():
     """Выполняется при запуске бота."""
     if PROXY_URL:
-        logger.info("Прокси включён для Telegram API и RuTracker")
+        logger.info("Прокси включён для Telegram API")
     logger.info("Бот запущен")
     validate_config()
 
 
 async def on_shutdown():
-    """Выполняется при остановке бота."""
+    """Выполняется при остановке бота: отменяет фоновые задачи и закрывает ресурсы."""
+    logger.info("Завершение работы бота...")
+
+    # Сначала останавливаем фоновый мониторинг загрузок,
+    # чтобы он не обращался к уже закрытым сессиям.
+    if task_monitor:
+        await task_monitor.shutdown()
+
+    # Закрываем все клиентские сессии. Каждую — отдельно, чтобы ошибка одной
+    # не помешала закрыть остальные.
+    cleanups = (
+        ("Telegram", bot.session.close()),
+        ("orchestrator", orchestrator_client.close()),
+        ("rutracker-mcp", rutracker_mcp_client.close()),
+        ("kinopub", kinopub_client.close()),
+        ("synology", asyncio.to_thread(synology_client.close)),
+    )
+    for name, coro in cleanups:
+        try:
+            await coro
+        except Exception as e:
+            logger.warning(f"Ошибка при закрытии {name}: {e}")
+
     logger.info("Бот остановлен")
-    await bot.session.close()
-    await rutracker_client.close()
-    await kinopub_client.close()
-    await asyncio.to_thread(synology_client.close)
+
+
+def _setup_signal_handlers(stop_event: asyncio.Event) -> None:
+    """Ставит обработчики SIGINT (Ctrl+C) и SIGTERM (docker stop), взводящие stop_event."""
+    loop = asyncio.get_running_loop()
+
+    def _request_stop(sig: signal.Signals) -> None:
+        logger.info("Получен сигнал %s — начинаю корректное завершение...", sig.name)
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _request_stop, sig)
+        except NotImplementedError:
+            # add_signal_handler недоступен (например, Windows) — используем signal.signal.
+            signal.signal(sig, lambda s, _f: stop_event.set())
 
 
 async def main():
+    """Главная функция."""
     global task_monitor
     # Инициализируем монитор задач
     task_monitor = TaskMonitor(bot, synology_client)
-    """Главная функция."""
+
     # Регистрируем обработчики событий
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
-    
+
+    # Событие остановки, взводимое по SIGINT/SIGTERM.
+    stop_event = asyncio.Event()
+    _setup_signal_handlers(stop_event)
+
     # Если задан WEBHOOK_URL, используем webhook, иначе polling
     if WEBHOOK_URL:
         from urllib.parse import urlparse
@@ -1267,17 +1124,33 @@ async def main():
         # Используем упрощенный вариант с aiogram
         from aiohttp import web
         
+        async def _process_update(update: Update):
+            """Фоновая обработка апдейта: исключения логируем, а не теряем."""
+            try:
+                await dp.feed_update(bot, update)
+            except Exception as e:
+                logger.error(f"Ошибка при обработке webhook: {e}", exc_info=True)
+
         async def webhook_handler(request):
-            """Обработчик webhook запросов."""
+            """Обработчик webhook запросов.
+
+            Сразу возвращаем 200 и обрабатываем апдейт в фоне, чтобы Telegram не
+            переотправлял тот же апдейт (иначе один и тот же inline-поиск дублируется
+            и ответ падает с "query is too old").
+            """
             if request.path == webhook_path:
                 try:
                     data = await request.json()
                     update = Update(**data)
-                    await dp.feed_update(bot, update)
-                    return web.Response()
                 except Exception as e:
-                    logger.error(f"Ошибка при обработке webhook: {e}", exc_info=True)
+                    logger.error(f"Ошибка при разборе webhook: {e}", exc_info=True)
                     return web.Response()
+                # Запускаем обработку без ожидания и держим сильную ссылку на задачу,
+                # чтобы её не собрал сборщик мусора до завершения.
+                task = asyncio.create_task(_process_update(update))
+                _background_tasks.add(task)
+                task.add_done_callback(_background_tasks.discard)
+                return web.Response()
             return web.Response(status=404)
         
         app = web.Application()
@@ -1294,16 +1167,13 @@ async def main():
         site = web.TCPSite(runner, host, port)
         await site.start()
         logger.info(f"Webhook сервер запущен на {host}:{port}{webhook_path}")
-        
-        # Ждем бесконечно
-        try:
-            await asyncio.Event().wait()
-        except KeyboardInterrupt:
-            logger.info("Получен сигнал остановки")
-        finally:
-            await runner.cleanup()
-            await bot.delete_webhook()
-            await on_shutdown()
+
+        # Ждём сигнала остановки (SIGINT/SIGTERM), затем корректно гасим сервер.
+        await stop_event.wait()
+        logger.info("Останавливаю webhook сервер...")
+        await runner.cleanup()
+        await bot.delete_webhook()
+        await on_shutdown()
     else:
         # Запускаем бота в режиме polling
         # Сначала удаляем webhook, если он был установлен ранее
@@ -1312,14 +1182,28 @@ async def main():
             logger.info("Webhook удален, переходим в режим polling")
         except Exception as e:
             logger.warning(f"Ошибка при удалении webhook (возможно, он не был установлен): {e}")
-        
+
         logger.info("Бот запущен в режиме polling")
-        await dp.start_polling(bot)
+        # Отключаем встроенную обработку сигналов aiogram — управляем ею сами,
+        # чтобы единообразно гасить оба режима. on_shutdown вызовется автоматически
+        # через dp.shutdown при остановке polling.
+        polling_task = asyncio.create_task(
+            dp.start_polling(bot, handle_signals=False)
+        )
+        stop_wait = asyncio.create_task(stop_event.wait())
+        done, _ = await asyncio.wait(
+            {polling_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED
+        )
+
+        # Если остановка пришла по сигналу — корректно прекращаем polling.
+        if stop_wait in done:
+            logger.info("Останавливаю polling...")
+            await dp.stop_polling()
+        else:
+            stop_wait.cancel()
+        await polling_task
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logger.info("Бот остановлен пользователем")
+    asyncio.run(main())
 

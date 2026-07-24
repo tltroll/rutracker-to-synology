@@ -402,6 +402,61 @@ class SynologyDownloadClient:
             logger.error("Ошибка при добавлении торрента: %s", exc, exc_info=True)
             return None
 
+    def add_torrent_url(
+        self,
+        url: str,
+        destination_folder: str,
+        priority: str = "normal",
+    ) -> Optional[str]:
+        """Добавляет задачу по URL (в т.ч. magnet-ссылке) в Download Station.
+
+        Args:
+            url: ссылка на торрент или magnet-ссылка (magnet:?xt=...).
+            destination_folder: целевая папка на NAS.
+            priority: зарезервирован для совместимости интерфейса; библиотека
+                Synology не позволяет задать приоритет при создании задачи.
+
+        Returns:
+            task_id в виде строки или None при ошибке.
+        """
+        _ = priority  # сохраняем параметр для обратной совместимости
+        if not url:
+            logger.error("Пустой URL для create_task")
+            return None
+        try:
+            logger.info("Добавление задачи по URL в %s", destination_folder)
+            result = self._call_api(
+                "create_task", url=url, destination=destination_folder,
+            )
+            is_err, code, msg = self._extract_error(result)
+            if is_err and code in DESTINATION_ERROR_CODES:
+                logger.warning(
+                    "Ошибка destination (code=%s msg=%s); "
+                    "повтор без указания destination",
+                    code, msg,
+                )
+                result = self._call_api("create_task", url=url, destination="")
+                is_err, code, msg = self._extract_error(result)
+            if is_err:
+                logger.error("Ошибка create_task: code=%s msg=%s", code, msg)
+                return None
+            task_id = self._extract_task_id(result)
+            if task_id is None:
+                logger.warning("Не удалось извлечь task_id из ответа: %s", result)
+            return task_id
+        except DownloadStationError as exc:
+            logger.error("DownloadStationError: %s", exc.error_message)
+            return None
+        except (SynoConnectionError, HTTPError) as exc:
+            logger.error(
+                "Сетевая ошибка при добавлении по URL: %s",
+                getattr(exc, "error_message", exc),
+            )
+            return None
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.error("Ошибка при добавлении задачи по URL: %s", exc, exc_info=True)
+            return None
+
     def get_task_status(self, task_id: str) -> Optional[dict]:
         """Возвращает статус задачи по ID.
 

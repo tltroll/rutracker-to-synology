@@ -13,6 +13,9 @@ class KinopubSearchClient:
     BASE_URL = "https://api.kinopub.link/v1.1"
     POSTER_BASE_URL_SMALL = "https://m.pushbr.com/poster/item/small"
     POSTER_BASE_URL_BIG = "https://m.pushbr.com/poster/item/big"
+    # Таймаут запроса: медленный/зависший автокомплит должен падать быстро,
+    # иначе он блокирует ответ на inline-запрос.
+    REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=8)
     
     def __init__(self):
         """Инициализация клиента."""
@@ -21,7 +24,7 @@ class KinopubSearchClient:
     async def _get_session(self) -> aiohttp.ClientSession:
         """Получает или создает сессию aiohttp."""
         if self.session is None or self.session.closed:
-            self.session = aiohttp.ClientSession()
+            self.session = aiohttp.ClientSession(timeout=self.REQUEST_TIMEOUT)
         return self.session
     
     async def close(self):
