@@ -28,11 +28,15 @@ env/
 
 # Environment variables
 .env
-.env.local
+.env.*
+!env.example
+*.pem
+*.key
 
-# IDE
+# IDE и локальные настройки агентов
 .idea/
 .vscode/
+.claude/
 *.swp
 *.swo
 *~
@@ -51,8 +55,7 @@ Thumbs.db
 123
 qwe.torrent
 
-# Docker
-*.dockerignore
+# Docker: сам .dockerignore нужен в репозитории (контекст сборки в CI)
 
 # Temporary files
 *.tmp

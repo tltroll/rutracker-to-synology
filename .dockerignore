@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env
+
+# IDE и локальные настройки агентов
+.vscode/
+.idea/
+.claude/
+*.swp
+*.swo
+*~
+
+# Git
+.git/
+.gitignore
+
+# Docker
+Dockerfile
+.dockerignore
+docker-compose.yml
+
+# Секреты и локальные файлы
+.env
+.env.*
+*.pem
+*.key
+
+# Другие файлы
+*.log
+*.torrent
+*.md
+env.example
+123
+qwe.torrent
+test*.py
+

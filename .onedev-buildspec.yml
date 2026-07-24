@@ -1,0 +1,75 @@
+version: 41
+jobs:
+# Сборка и публикация образа. Перезапуск этого джоба пересобирает и
+# перепушивает образ, деплоя не касается.
+- name: release image
+  # Явно на агента с докером: дефолтный executor живёт на самом Synology,
+  # где buildx падает в runc ("unsafe procfs detected") на любом RUN.
+  jobExecutor: docker
+  steps:
+  - !CheckoutStep
+    name: checkout
+    cloneCredential: !DefaultCredential {}
+    withLfs: false
+    withSubmodules: false
+    condition: SUCCESSFUL
+  # Dockerfile и контекст сборки — в корне репозитория, дефолты подходят.
+  # Тег образа равен git-тегу: версия живёт только в git.
+  - !BuildImageStep
+    name: build and push
+    output: !RegistryOutput
+      tags: r.uwwu.me/rutracker/download-films/rutracker-to-synology:@tag@
+    platforms: linux/amd64
+    registryLogins:
+    - registryUrl: r.uwwu.me
+      userName: '@secret:registry_user@'
+      passwordSecret: registry_password
+    condition: SUCCESSFUL
+  triggers:
+  - !TagCreateTrigger
+    tags: '*'
+  retryCondition: never
+  maxRetries: 3
+  timeout: 3600
+
+# Деплой отдельным джобом, чтобы перезапускать его без пересборки образа.
+# Выкатить старую версию = запустить этот джоб на её теге.
+- name: deploy to synology
+  jobExecutor: docker
+  # Ждём успешной сборки того же коммита. Готовая сборка переиспользуется,
+  # поэтому ручной перезапуск деплоя образ не пересобирает.
+  jobDependencies:
+  - jobName: release image
+    requireSuccessful: true
+  steps:
+  # Правим версию в .env стека и поднимаем только свой сервис
+  # (up -d bot), оркестратор и rutracker-mcp не трогаем.
+  # Каталог стека и имя переменной захардкожены — CI про них знать неоткуда.
+  - !CommandStep
+    name: deploy
+    runInContainer: true
+    image: alpine:3.20
+    interpreter: !DefaultInterpreter
+      # commands — один блок текста, а не список строк: список ломает
+      # миграцию спеки на сервере (ClassCastException в migrateSteps).
+      commands: |
+        apk add --no-cache openssh-client sshpass
+        # sshpass -e берёт пароль из окружения, а не из argv; тот же пароль
+        # уходит в stdin, откуда его читает sudo -S. В аргументах команд
+        # (ps на агенте и на NAS) пароль не появляется ни разу.
+        export SSHPASS='@secret:syn_password@'
+        printf '%s\n' "$SSHPASS" | sshpass -e ssh -T \
+          -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          pdcadm@@10.216.0.237 \
+          "cd /volume1/docker/rutracker-to-synology && \
+           sed -i 's/^BOT_VERSION=.*/BOT_VERSION=@tag@/' .env && \
+           sudo -S /usr/local/bin/docker-compose up -d bot"
+    condition: SUCCESSFUL
+  triggers:
+  - !TagCreateTrigger
+    tags: '*'
+  # Деплой идемпотентен, но ретраить его вслепую не хочется: пусть падает
+  # видимо и перезапускается руками.
+  retryCondition: never
+  maxRetries: 1
+  timeout: 600

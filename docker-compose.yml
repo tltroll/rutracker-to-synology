@@ -1,31 +1,28 @@
-version: '3.8'
-
 services:
   bot:
-    image: tltroll/rutracker-to-synology
+    # Образ собирает OneDev по git-тегу (.onedev-buildspec.yml), тег = версия в git.
+    image: r.uwwu.me/rutracker/download-films/rutracker-to-synology:${BOT_VERSION:-latest}
+    container_name: download_films_bot
     restart: unless-stopped
     environment:
       # Telegram Bot
-      - TELEGRAM_BOT_TOKEN=your_telegram_bot_token_here
-      - WEBHOOK_URL=
-      - PROXY_URL=
-      # Rutracker
-      - RUTRACKER_LOGIN=your_rutracker_login
-      - RUTRACKER_PASSWORD=your_rutracker_password
-      - RUTRACKER_USER_AGENT=
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:?задай в .env}
+      - WEBHOOK_URL=${WEBHOOK_URL:-}
+      - PROXY_URL=${PROXY_URL:-}
+      # Соседние сервисы того же стека — по именам сервисов.
+      - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://orchestrator:8000}
+      - RUTRACKER_MCP_URL=${RUTRACKER_MCP_URL:-http://rutracker-mcp:8080/mcp}
       # Synology NAS
-      - SYNOLOGY_HOST=192.168.1.100
-      - SYNOLOGY_PORT=5000
-      - SYNOLOGY_USERNAME=your_synology_username
-      - SYNOLOGY_PASSWORD=your_synology_password
-      - SYNOLOGY_USE_HTTPS=False
+      - SYNOLOGY_HOST=${SYNOLOGY_HOST:?задай в .env}
+      - SYNOLOGY_PORT=${SYNOLOGY_PORT:-443}
+      - SYNOLOGY_USERNAME=${SYNOLOGY_USERNAME:?задай в .env}
+      - SYNOLOGY_PASSWORD=${SYNOLOGY_PASSWORD:?задай в .env}
+      - SYNOLOGY_USE_HTTPS=${SYNOLOGY_USE_HTTPS:-True}
       # Download Station папки
-      - DOWNLOAD_STATION_FOLDER_1080=/downloads/1080p
-      - DOWNLOAD_STATION_FOLDER_2160=/downloads/2160p
-      - DOWNLOAD_STATION_FOLDER_SERIAL=/downloads/serials
-      # Разрешенные пользователи (ID через запятую)
-      - ALLOWED_USER_IDS=123456789,987654321
-    # Раскомментируйте, если используете webhook и нужно пробросить порт
-    # ports:
-    #   - "8000:8000"
-
+      - DOWNLOAD_STATION_FOLDER_1080=${DOWNLOAD_STATION_FOLDER_1080:-downloads/films}
+      - DOWNLOAD_STATION_FOLDER_2160=${DOWNLOAD_STATION_FOLDER_2160:-downloads/films}
+      - DOWNLOAD_STATION_FOLDER_SERIAL=${DOWNLOAD_STATION_FOLDER_SERIAL:-downloads/tv}
+      # Разрешённые пользователи (ID через запятую)
+      - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:?задай в .env}
+    ports:
+      - "8077:8000"
