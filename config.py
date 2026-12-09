@@ -45,6 +45,9 @@ ALLOWED_USER_IDS = [
     if user_id.strip().isdigit()
 ]
 
+# Уровень логирования (DEBUG/INFO/WARNING/ERROR), по умолчанию INFO
+LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()
+
 # Проверка обязательных переменных
 REQUIRED_VARS = [
     'TELEGRAM_BOT_TOKEN',

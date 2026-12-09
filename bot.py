@@ -23,7 +23,7 @@ from aiogram.utils.chat_action import ChatActionSender
 
 from config import (
     TELEGRAM_BOT_TOKEN, validate_config, ALLOWED_USER_IDS, WEBHOOK_URL,
-    PROXY_URL,
+    PROXY_URL, LOG_LEVEL,
     DOWNLOAD_STATION_FOLDER_1080, DOWNLOAD_STATION_FOLDER_2160,
     DOWNLOAD_STATION_FOLDER_SERIAL,
 )
@@ -35,9 +35,12 @@ from utils import extract_resolution
 
 # Настройка логирования
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=LOG_LEVEL,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
+# aiogram шлёт chat action каждые 5 секунд во время долгого ожидания —
+# при DEBUG эти строки забивают лог, держим её на WARNING.
+logging.getLogger('aiogram.utils.chat_action').setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
